@@ -1378,7 +1378,7 @@
 
   // Guarda os arquivos do site no celular para abrir mais rápido
   if ('serviceWorker' in navigator && location.protocol === 'https:') {
-    window.addEventListener('load', () => { navigator.serviceWorker.register('sw.js').catch(() => {}); });
+    navigator.serviceWorker.register('sw.js').catch(() => {});
   }
 
   iniciar();
