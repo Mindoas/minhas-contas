@@ -417,3 +417,6 @@ button.barra-item:active { background: var(--primaria-clara); }
 @media (prefers-reduced-motion: reduce) {
   * { animation: none !important; transition: none !important; }
 }
+
+#tela-carregando .btn { margin-top: 8px; }
+#carregando-msg { max-width: 320px; color: var(--texto-suave); }

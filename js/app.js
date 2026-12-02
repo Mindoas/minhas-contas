@@ -4,7 +4,17 @@
 (function () {
   'use strict';
 
-  const sb = window.supabase.createClient(CONFIG.SUPABASE_URL, CONFIG.SUPABASE_KEY);
+  // Toda chamada ao servidor desiste depois de 15 segundos (evita a tela "travada")
+  const TEMPO_MAXIMO_MS = 15000;
+  function fetchComTempo(url, opcoes = {}) {
+    const controle = new AbortController();
+    const timer = setTimeout(() => controle.abort(), TEMPO_MAXIMO_MS);
+    if (opcoes.signal) opcoes.signal.addEventListener('abort', () => controle.abort());
+    return fetch(url, { ...opcoes, signal: controle.signal }).finally(() => clearTimeout(timer));
+  }
+  const sb = window.supabase.createClient(CONFIG.SUPABASE_URL, CONFIG.SUPABASE_KEY, {
+    global: { fetch: fetchComTempo }
+  });
   const $ = (id) => document.getElementById(id);
   const $$ = (sel, raiz = document) => Array.from(raiz.querySelectorAll(sel));
 
@@ -74,6 +84,7 @@
     const m = String(erro?.message || erro || '');
     if (/invalid login/i.test(m)) return 'E-mail ou senha incorretos.';
     if (/email not confirmed/i.test(m)) return 'Este e-mail ainda não foi confirmado.';
+    if (/abort|timeout|tempo/i.test(m) || erro?.name === 'AbortError') return 'O servidor demorou para responder. Verifique a internet e tente de novo.';
     if (/failed to fetch|network/i.test(m)) return 'Sem conexão com a internet. Tente de novo.';
     return 'Algo deu errado. Tente de novo.';
   }
@@ -186,7 +197,10 @@
     if (!email || !senha) { erro.textContent = 'Preencha o e-mail e a senha.'; return; }
     const botao = e.submitter || $('form-login').querySelector('button');
     botao.disabled = true; botao.textContent = 'Entrando…';
-    const { data, error } = await sb.auth.signInWithPassword({ email, password: senha });
+    let data, error;
+    try {
+      ({ data, error } = await sb.auth.signInWithPassword({ email, password: senha }));
+    } catch (e) { error = e; }
     botao.disabled = false; botao.textContent = 'Entrar';
     if (error) { erro.textContent = mensagemErro(error); return; }
     $('login-senha').value = '';
@@ -294,11 +308,16 @@
 
   async function aposLogin(usuario) {
     estado.usuario = usuario;
+    // Já começa a buscar os dados enquanto a pessoa digita a senha de 4 números
+    estado.preCategorias = carregarCategorias();
+    estado.preInicio = { em: Date.now(), promessa: buscarDadosInicio() };
+    estado.preInicio.promessa.catch(() => {});
     if (armazenamento.ler(chavePin())) abrirPin('entrar');
     else abrirPin('criar');
   }
 
   async function desbloqueado(destino) {
+    if (estado.preCategorias) { await estado.preCategorias; estado.preCategorias = null; }
     if (!estado.categorias.length) await carregarCategorias();
     mostrarTela(destino);
   }
@@ -307,9 +326,11 @@
   // Categorias
   // ---------------------------------------------------------
   async function carregarCategorias() {
-    const { data, error } = await sb.from('categorias').select('*').order('ordem').order('nome');
-    if (error) { mostrarAviso(mensagemErro(error)); return; }
-    estado.categorias = data;
+    try {
+      const { data, error } = await sb.from('categorias').select('*').order('ordem').order('nome');
+      if (error) { mostrarAviso(mensagemErro(error)); return; }
+      estado.categorias = data;
+    } catch (e) { mostrarAviso(mensagemErro(e)); }
   }
 
   // ---------------------------------------------------------
@@ -339,17 +360,29 @@
   // ---------------------------------------------------------
   // Início
   // ---------------------------------------------------------
+  function buscarDadosInicio() {
+    const agora = new Date();
+    return Promise.all([
+      sb.from('lancamentos').select('tipo, valor')
+        .gte('data', inicioMes(agora).toISOString()).lt('data', fimMes(agora).toISOString()),
+      sb.from('lancamentos').select('*').order('data', { ascending: false }).limit(5)
+    ]);
+  }
+
   async function carregarInicio() {
     const agora = new Date();
     const h = agora.getHours();
     $('saudacao').textContent = h < 12 ? 'Bom dia!' : h < 18 ? 'Boa tarde!' : 'Boa noite!';
     $('inicio-mes').textContent = nomeMes(agora);
 
-    const [mes, ultimos] = await Promise.all([
-      sb.from('lancamentos').select('tipo, valor')
-        .gte('data', inicioMes(agora).toISOString()).lt('data', fimMes(agora).toISOString()),
-      sb.from('lancamentos').select('*').order('data', { ascending: false }).limit(5)
-    ]);
+    // Usa os dados já buscados enquanto a pessoa digitava a senha (se forem recentes)
+    let promessa = null;
+    if (estado.preInicio && Date.now() - estado.preInicio.em < 60000) promessa = estado.preInicio.promessa;
+    estado.preInicio = null;
+    let mes, ultimos;
+    try {
+      [mes, ultimos] = await (promessa || buscarDadosInicio());
+    } catch (e) { mostrarAviso(mensagemErro(e)); return; }
     if (mes.error || ultimos.error) { mostrarAviso(mensagemErro(mes.error || ultimos.error)); return; }
 
     let entrou = 0, saiu = 0;
@@ -1321,9 +1354,32 @@
 
   async function iniciar() {
     aplicarFonte();
-    const { data: { session } } = await sb.auth.getSession();
-    if (session?.user) aposLogin(session.user);
-    else mostrarTela('tela-login');
+    $('carregando-msg').textContent = 'Carregando…';
+    $('carregando-spinner').classList.remove('oculto');
+    $('btn-tentar-novamente').classList.add('oculto');
+    const lento = setTimeout(() => { $('carregando-msg').textContent = 'Conectando ao servidor… só um instante.'; }, 4000);
+    try {
+      const resposta = await Promise.race([
+        sb.auth.getSession(),
+        new Promise((_, rejeitar) => setTimeout(() => rejeitar(new Error('timeout')), TEMPO_MAXIMO_MS))
+      ]);
+      clearTimeout(lento);
+      const session = resposta?.data?.session;
+      if (session?.user) aposLogin(session.user);
+      else mostrarTela('tela-login');
+    } catch (e) {
+      clearTimeout(lento);
+      $('carregando-spinner').classList.add('oculto');
+      $('carregando-msg').textContent = 'Não foi possível conectar. Verifique a internet e toque em "Tentar de novo".';
+      $('btn-tentar-novamente').classList.remove('oculto');
+    }
   }
+  $('btn-tentar-novamente').onclick = iniciar;
+
+  // Guarda os arquivos do site no celular para abrir mais rápido
+  if ('serviceWorker' in navigator && location.protocol === 'https:') {
+    window.addEventListener('load', () => { navigator.serviceWorker.register('sw.js').catch(() => {}); });
+  }
+
   iniciar();
 })();
